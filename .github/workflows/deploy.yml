@@ -19,6 +19,6 @@ jobs:
           key: ${{ secrets.HOSTINGER_SSH_KEY }}
           port: ${{ secrets.HOSTINGER_PORT }}
           source: "."
-          target: "/home/${{ secrets.HOSTINGER_USER }}/domains/finaccord.kashiskin.com/public_html"
+          target: "/home/${{ secrets.HOSTINGER_USER }}/domains/mygarage.meetingpipeline.com/public_html"
           rm: true
           overwrite: true
