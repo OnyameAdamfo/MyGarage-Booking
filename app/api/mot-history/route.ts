@@ -1,5 +1,10 @@
 /**
- * GOV.UK MOT History API Integration
+ * GOV.UK MOT History API Integration (New API - v1)
+ *
+ * Updated to use the new DVSA MOT History API.
+ * The old beta.check-mot.service.gov.uk was deprecated on September 1st, 2025.
+ *
+ * New API Documentation: https://documentation.history.mot.api.gov.uk/
  *
  * This is a FREE official UK government API that provides:
  * - Full MOT test history for any UK vehicle
@@ -7,110 +12,156 @@
  * - Pass/fail results with reasons
  * - Advisory notes
  * - Test dates and expiry dates
- *
- * API Documentation: https://dvsa.github.io/mot-history-api-documentation/
- *
- * NO OTHER GARAGE BOOKING APP HAS THIS!
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 
-const MOT_API_URL = 'https://beta.check-mot.service.gov.uk/trade/vehicles/mot-tests';
+// ── Token cache (persists across warm invocations on Vercel) ──
+let cachedToken: string | null = null;
+let tokenExpiresAt = 0;
 
-export interface MOTTest {
-    completedDate: string;
-    testResult: 'PASSED' | 'FAILED';
-    expiryDate?: string;
-    odometerValue?: string;
-    odometerUnit?: string;
-    motTestNumber: string;
-    rfrAndComments?: {
-        text: string;
-        type: 'ADVISORY' | 'FAIL' | 'PRS' | 'MINOR' | 'MAJOR' | 'DANGEROUS';
-    }[];
-}
-
-export interface MOTVehicle {
-    registration: string;
-    make: string;
-    model: string;
-    firstUsedDate?: string;
-    fuelType?: string;
-    primaryColour?: string;
-    motTests?: MOTTest[];
-    motTestExpiryDate?: string;
-}
-
-export async function GET(request: NextRequest) {
-    const { searchParams } = new URL(request.url);
-    const registration = searchParams.get('reg')?.toUpperCase().replace(/\s/g, '');
-
-    if (!registration) {
-        return NextResponse.json(
-            { error: 'Registration number is required' },
-            { status: 400 }
-        );
+// ── Step 1: Get an OAuth 2.0 access token from Microsoft Entra ID ──
+async function getAccessToken(): Promise<string> {
+        // Return cached token if still valid (with 5-min buffer)
+    if (cachedToken && Date.now() < tokenExpiresAt - 5 * 60 * 1000) {
+                return cachedToken;
     }
 
-    // Validate UK registration format (basic check)
-    const ukRegPattern = /^[A-Z]{2}[0-9]{2}\s?[A-Z]{3}$|^[A-Z][0-9]{1,3}\s?[A-Z]{3}$|^[A-Z]{3}\s?[0-9]{1,3}[A-Z]$|^[0-9]{1,4}\s?[A-Z]{1,3}$/;
-    if (!ukRegPattern.test(registration)) {
-        return NextResponse.json(
-            { error: 'Invalid UK registration format' },
-            { status: 400 }
-        );
+    const clientId = process.env.MOT_CLIENT_ID;
+        const clientSecret = process.env.MOT_CLIENT_SECRET;
+
+    if (!clientId || !clientSecret) {
+                throw new Error('MOT_CLIENT_ID or MOT_CLIENT_SECRET is not configured');
+    }
+
+    // Token URL - use MOT_TOKEN_URL env var if set, otherwise use default DVSA tenant
+    const tokenUrl =
+                process.env.MOT_TOKEN_URL ||
+                'https://login.microsoftonline.com/a455b827-244f-4c97-b74b-0b0c24d845be/oauth2/v2.0/token';
+
+    const body = new URLSearchParams({
+                grant_type: 'client_credentials',
+                client_id: clientId,
+                client_secret: clientSecret,
+                scope: 'https://tapi.dvsa.gov.uk/.default',
+    });
+
+    const res = await fetch(tokenUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body,
+    });
+
+    if (!res.ok) {
+                const errText = await res.text();
+                console.error('Token request failed:', res.status, errText);
+                throw new Error(`Failed to obtain access token: ${res.status}`);
+    }
+
+    const data = await res.json();
+        cachedToken = data.access_token;
+        tokenExpiresAt = Date.now() + data.expires_in * 1000;
+        return cachedToken!;
+}
+
+// ── Step 2: Handle the GET request ──
+export async function GET(request: NextRequest) {
+        const reg = request.nextUrl.searchParams.get('reg');
+
+    if (!reg) {
+                return NextResponse.json(
+                    { error: 'Registration number is required' },
+                    { status: 400 }
+                            );
     }
 
     try {
-        // Check if we have an API key configured
-        const apiKey = process.env.MOT_API_KEY;
+                const accessToken = await getAccessToken();
+                const apiKey = process.env.MOT_API_KEY;
 
-        if (!apiKey) {
-            return NextResponse.json(
-                { error: 'MOT API key is not configured. Please add MOT_API_KEY to your environment variables.' },
-                { status: 500 }
-            );
-        }
-
-        // Use the official DVSA Trade API
-        const response = await fetch(`${MOT_API_URL}?registration=${registration}`, {
-            headers: {
-                'Accept': 'application/json',
-                'x-api-key': apiKey,
-            },
-            next: { revalidate: 3600 } // Cache for 1 hour
-        });
-
-        if (response.ok) {
-            const data = await response.json();
-            // DVSA API returns an array of vehicles - extract the first one
-            const vehicleData = Array.isArray(data) ? data[0] : data;
-            if (!vehicleData) {
-                return NextResponse.json(
-                    { error: 'No MOT data found for this vehicle.' },
-                    { status: 404 }
-                );
+            if (!apiKey) {
+                            throw new Error('MOT_API_KEY is not configured');
             }
-            return NextResponse.json(vehicleData);
-        } else if (response.status === 404) {
-            return NextResponse.json(
-                { error: 'Vehicle not found. Please check the registration number.' },
-                { status: 404 }
-            );
-        } else {
-            const errorText = await response.text().catch(() => 'Unknown error');
-            console.error(`MOT API returned status ${response.status}: ${errorText}`);
-            return NextResponse.json(
-                { error: `MOT service returned an error (${response.status}). Please try again later.` },
-                { status: response.status }
-            );
-        }
 
-    } catch (error) {
-        console.error('MOT API Error:', error);
-        return NextResponse.json(
-            { error: 'Failed to fetch MOT history. Please try again.' },
-            { status: 500 }
-        );
+            // New API endpoint
+            const apiUrl = `https://history.mot.api.gov.uk/v1/trade/vehicles/registration/${encodeURIComponent(reg)}`;
+
+            const res = await fetch(apiUrl, {
+                            headers: {
+                                                Authorization: `Bearer ${accessToken}`,
+                                                'X-API-Key': apiKey,
+                            },
+            });
+
+            if (!res.ok) {
+                            const errorData = await res.json().catch(() => null);
+                            const errorCode = errorData?.errorCode || '';
+                            const errorMessage = errorData?.errorMessage || '';
+
+                    console.error('MOT API Error:', res.status, errorCode, errorMessage);
+
+                    if (res.status === 404 || errorCode === 'MOTH-NF-01') {
+                                        return NextResponse.json(
+                                            { error: 'Vehicle not found. Please check the registration number.' },
+                                            { status: 404 }
+                                                            );
+                    }
+
+                    if (res.status === 400 || errorCode === 'MOTH-IV-03') {
+                                        return NextResponse.json(
+                                            { error: 'Invalid registration number format.' },
+                                            { status: 400 }
+                                                            );
+                    }
+
+                    return NextResponse.json(
+                        { error: 'Failed to fetch MOT history. Please try again.' },
+                        { status: res.status }
+                                    );
+            }
+
+            const vehicleData = await res.json();
+
+            // ── Step 3: Transform response to match frontend expectations ──
+            const motTests = (vehicleData.motTests || []).map((test: any) => ({
+                            completedDate: test.completedDate,
+                            testResult: test.testResult,
+                            expiryDate: test.expiryDate || null,
+                            odometerValue: test.odometerValue || null,
+                            odometerUnit: test.odometerUnit || null,
+                            motTestNumber: test.motTestNumber || null,
+                            // Map "defects" (new API) to "rfrAndComments" (frontend expects this)
+                            rfrAndComments: (test.defects || []).map((defect: any) => ({
+                                                type: defect.type,
+                                                text: defect.text,
+                                                dangerous: defect.dangerous || false,
+                            })),
+            }));
+
+            // Derive motTestExpiryDate from the latest PASSED test
+            const latestPass = motTests.find(
+                            (t: any) => t.testResult === 'PASSED' && t.expiryDate
+                        );
+
+            const result = {
+                            registration: vehicleData.registration,
+                            make: vehicleData.make,
+                            model: vehicleData.model,
+                            primaryColour: vehicleData.primaryColour || null,
+                            fuelType: vehicleData.fuelType || null,
+                            firstUsedDate: vehicleData.firstUsedDate || null,
+                            manufactureDate: vehicleData.manufactureDate || null,
+                            engineSize: vehicleData.engineSize || null,
+                            motTestExpiryDate: latestPass?.expiryDate || null,
+                            motTests,
+            };
+
+            return NextResponse.json(result);
+    } catch (err: any) {
+                console.error('MOT API Error:', err.message || err);
+                return NextResponse.json(
+                    { error: 'Failed to fetch MOT history. Please try again.' },
+                    { status: 500 }
+                            );
     }
 }
